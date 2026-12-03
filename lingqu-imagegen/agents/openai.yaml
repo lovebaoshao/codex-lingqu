@@ -1,0 +1,4 @@
+interface:
+  display_name: "灵渠生图skill"
+  short_description: "仅在消息包含灵渠且明确要求出图时调用，支持多图，默认只出一张，不自动重试"
+  default_prompt: "使用 $lingqu-imagegen：灵渠，按我的描述生成一张图片。"
