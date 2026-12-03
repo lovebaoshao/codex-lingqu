@@ -1,4 +1,4 @@
 interface:
   display_name: "灵渠生图skill"
-  short_description: "仅在消息包含灵渠且明确要求出图时调用，支持多图，默认只出一张，不自动重试"
-  default_prompt: "使用 $lingqu-imagegen：灵渠，按我的描述生成一张图片。"
+  short_description: "仅 gpt-image-2 可省略宽高；查询令牌可见的图像模型，失败时显示原因"
+  default_prompt: "使用 $lingqu-imagegen：灵渠，生成一张 500×500 像素的图片。"

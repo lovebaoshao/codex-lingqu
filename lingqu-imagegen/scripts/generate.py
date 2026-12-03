@@ -3,40 +3,23 @@ import argparse
 import base64
 import binascii
 import json
-import os
 from pathlib import Path
 import re
 import sys
+from tempfile import NamedTemporaryFile
 import unicodedata
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request, build_opener
 from uuid import uuid4
 
+from image_download import download_image
 from model_state import selected_model
+from tokenhub import API_BASE, NoRedirect, describe_http_error, require_key
 
-BASE = "https://tokenhub.wetok.ai/v1/images/"
-KEY = "TOKENHUB_API_KEY"
+BASE = API_BASE + "images/"
 MAX_RESPONSE = 64 * 1024 * 1024
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def load_key():
-    if os.name == "nt":
-        import winreg
-
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as env:
-                value, _ = winreg.QueryValueEx(env, KEY)
-                if isinstance(value, str) and value.strip():
-                    return value.strip()
-        except FileNotFoundError:
-            pass
-    return os.environ.get(KEY, "").strip()
+DOUBAO_MIN_SIDE = 960
 
 
 def image_type(data):
@@ -86,6 +69,51 @@ def output_count(job):
     return count
 
 
+PIXELS = r"([1-9][0-9]*)"
+UNIT = r"(?:\s*(?:像素|px))?"
+NUMBER_END = r"(?![0-9]|\.[0-9])"
+SIZE_PATTERNS = (
+    rf"(?<![0-9.+-]){PIXELS}{UNIT}\s*(?:[x×*∗]|乘(?:以)?)\s*{PIXELS}{NUMBER_END}{UNIT}",
+    rf"宽(?:度)?\s*[:=]?\s*{PIXELS}{UNIT}\s*(?:[,，、;；]\s*)?高(?:度)?\s*[:=]?\s*{PIXELS}{NUMBER_END}{UNIT}",
+    rf"高(?:度)?\s*[:=]?\s*{PIXELS}{UNIT}\s*(?:[,，、;；]\s*)?宽(?:度)?\s*[:=]?\s*{PIXELS}{NUMBER_END}{UNIT}",
+    rf"宽高(?:各|均为|都是|都为)\s*{PIXELS}{NUMBER_END}{UNIT}",
+)
+
+
+def find_sizes(text, *, whole=False):
+    text = unicodedata.normalize("NFKC", text).lower().strip().replace(r"\*", "*")
+    for index, pattern in enumerate(SIZE_PATTERNS):
+        if whole:
+            match = re.fullmatch(pattern, text)
+            matches = (match,) if match else ()
+        else:
+            matches = re.finditer(pattern, text)
+        for match in matches:
+            numbers = match.groups()
+            if index == 2:
+                numbers = numbers[::-1]
+            yield "x".join(numbers if len(numbers) == 2 else numbers * 2)
+
+
+def explicit_size(job, model):
+    if model == "gpt-image-2" and "size" not in job and "size_reply" not in job:
+        return None
+    value = job.get("size")
+    size = next(find_sizes(value, whole=True), None) if isinstance(value, str) else None
+    is_doubao = model.startswith("doubao-")
+    if size is None:
+        example = f"{DOUBAO_MIN_SIDE}×{DOUBAO_MIN_SIDE}" if is_doubao else "500×500"
+        raise ValueError(f"请先告诉我输出图片的宽和高，例如 {example} 像素。未调用灵渠。")
+    if is_doubao:
+        width, height = map(int, size.split("x"))
+        if min(width, height) < DOUBAO_MIN_SIDE:
+            raise ValueError(f"豆包模型的宽和高都至少要 {DOUBAO_MIN_SIDE} 像素。未调用灵渠。")
+    text = required_text(job, "size_reply" if "size_reply" in job else "user_message")
+    if size not in find_sizes(text):
+        raise ValueError("请求的输出尺寸与用户明确提供的宽高不匹配。未调用灵渠。")
+    return size
+
+
 def reference_paths(job):
     if "images" in job:
         if "image" in job:
@@ -100,10 +128,11 @@ def reference_paths(job):
 
 
 def create_payload(job, count):
-    fields = {"model": required_text(job, "model"),
-              "prompt": required_text(job, "prompt"), "n": count}
-    if "size" in job:
-        fields["size"] = required_text(job, "size")
+    model = required_text(job, "model")
+    fields = {"model": model, "prompt": required_text(job, "prompt"), "n": count}
+    size = explicit_size(job, model)
+    if size is not None:
+        fields["size"] = size
     paths = reference_paths(job)
     if not paths:
         return "generations", "application/json", json.dumps(
@@ -137,7 +166,19 @@ def create_payload(job, count):
     return "edits", f"multipart/form-data; boundary={boundary}", b"".join(chunks)
 
 
-def read_image(item, destination):
+def save_image(data, destination):
+    suffix, _ = image_type(data)
+    path = destination / f"lingqu-{uuid4().hex[:12]}.{suffix}"
+    with path.open("xb") as output:
+        output.write(data)
+    return {"image_file": str(path)}
+
+
+def download_to_disk(model):
+    return model.startswith("doubao-") or model == "linqu-image"
+
+
+def read_image(item, destination, model):
     if not isinstance(item, dict):
         raise ValueError("图片结果格式无效。")
     encoded = item.get("b64_json")
@@ -146,20 +187,19 @@ def read_image(item, destination):
             data = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError):
             raise ValueError("服务返回的图片编码无效。") from None
-        suffix, _ = image_type(data)
-        path = destination / f"lingqu-{uuid4().hex[:12]}.{suffix}"
-        with path.open("xb") as output:
-            output.write(data)
-        return {"image_file": str(path)}
+        return save_image(data, destination)
     url = item.get("url")
     if isinstance(url, str):
+        if download_to_disk(model):
+            data = download_image(url, allow_http=model == "linqu-image")
+            return save_image(data, destination)
         parts = urlsplit(url)
         if parts.scheme == "https" and parts.hostname and not parts.username and not parts.password:
             return {"image_url": url}
     raise ValueError("响应未提供可用的图片文件或 HTTPS 图片链接。")
 
 
-def read_result(response, destination, count):
+def read_result(response, destination, count, model):
     raw = response.read(MAX_RESPONSE + 1)
     if len(raw) > MAX_RESPONSE:
         raise ValueError("响应超出脚本处理上限。")
@@ -169,18 +209,57 @@ def read_result(response, destination, count):
             raise TypeError()
     except (ValueError, UnicodeError, KeyError, TypeError):
         raise ValueError("响应里没有可读取的图片。") from None
+    return save_results(items, destination, count, model)
+
+
+def save_results(items, destination, count, model):
     images = []
     errors = []
+    failed_links = []
     for index, item in enumerate(items, 1):
         try:
-            images.append({"index": index, **read_image(item, destination)})
+            images.append({"index": index, **read_image(item, destination, model)})
+            continue
         except ValueError as error:
             errors.append({"index": index, "message": str(error)})
         except OSError:
             errors.append({"index": index, "message": "无法保存这张图片。"})
+        if download_to_disk(model) and isinstance(item, dict):
+            url = item.get("url")
+            if isinstance(url, str) and url.startswith(("http://", "https://")):
+                failed_links.append(url)
+    ticket = None
+    if failed_links:
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                    prefix="lingqu-download-", suffix=".json") as file:
+                json.dump({"model": model, "urls": failed_links}, file)
+                ticket = file.name
+        except OSError:
+            pass
     if not images:
-        raise ValueError("响应里的图片全部无法读取或保存。")
-    return {"requested": count, "returned": len(items), "images": images, "errors": errors}
+        reason = "、".join(dict.fromkeys(error["message"] for error in errors))
+        recovery = f" 仅重试下载的本机记录：{ticket}" if ticket else ""
+        raise ValueError(f"灵渠图片结果未能保存。{reason}{recovery}")
+    result = {"requested": count, "returned": len(items), "images": images, "errors": errors}
+    if ticket:
+        result["download_retry"] = ticket
+    return result
+
+
+def retry_download(ticket, destination):
+    with ticket.open(encoding="utf-8") as file:
+        saved = json.load(file)
+    if not isinstance(saved, dict):
+        raise ValueError("图片下载记录无效。")
+    model, urls = saved.get("model"), saved.get("urls")
+    if not isinstance(model, str) or not download_to_disk(model) or not isinstance(urls, list) or not urls or not all(
+        isinstance(url, str) and url.startswith(("http://", "https://")) for url in urls
+    ):
+        raise ValueError("图片下载记录无效。")
+    destination = destination.resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    return save_results([{"url": url} for url in urls], destination, len(urls), model)
 
 
 def generate(job, destination):
@@ -195,11 +274,7 @@ def generate(job, destination):
         raise ValueError("请求模型与本会话确认的模型不同，未调用灵渠。")
     count = output_count(job)
     endpoint, content_type, body = create_payload(job, count)
-    key = load_key()
-    if not key:
-        raise ValueError("未找到 TOKENHUB_API_KEY，未调用灵渠。")
-    if not key.isascii() or any(char.isspace() for char in key):
-        raise ValueError("TOKENHUB_API_KEY 格式无效，未调用灵渠。")
+    key = require_key()
     destination = destination.resolve()
     destination.mkdir(parents=True, exist_ok=True)
 
@@ -211,11 +286,10 @@ def generate(job, destination):
     )
     try:
         with build_opener(NoRedirect()).open(request, timeout=180) as response:
-            return read_result(response, destination, count)
+            return read_result(response, destination, count, chosen)
     except HTTPError as error:
-        code = error.code
-        error.close()
-        raise ValueError(f"灵渠返回 HTTP {code}；未重试，请结合服务端用量记录核对。") from None
+        reason = describe_http_error(error, key)
+        raise ValueError(f"{reason}；未重试。") from None
     except (URLError, OSError):
         raise ValueError("网络或结果保存失败；未重试，是否已生成或计费请核对服务端用量记录。") from None
     except ValueError as error:
@@ -224,9 +298,19 @@ def generate(job, destination):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--request", required=True, type=Path)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--request", type=Path)
+    action.add_argument("--retry-download", type=Path, help="只下载已生成的图片")
     parser.add_argument("--output-dir", required=True, type=Path)
     args = parser.parse_args()
+    if args.retry_download is not None:
+        try:
+            result = retry_download(args.retry_download, args.output_dir)
+        except (OSError, ValueError) as error:
+            print(str(error), file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=True))
+        return 0
     try:
         with args.request.open(encoding="utf-8-sig") as file:
             job = json.load(file)
