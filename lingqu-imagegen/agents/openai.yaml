@@ -1,4 +1,0 @@
-interface:
-  display_name: "灵渠生图skill"
-  short_description: "仅 gpt-image-2 可省略宽高；查询令牌可见的图像模型，失败时显示原因"
-  default_prompt: "使用 $lingqu-imagegen：灵渠，生成一张 500×500 像素的图片。"
